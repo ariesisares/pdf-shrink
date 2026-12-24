@@ -9,10 +9,9 @@ offline, and it never changes the original: each result is saved as
 Download the file for your computer from the
 [Releases page](https://github.com/ariesisares/pdf-shrink/releases).
 
-**macOS 15 or later**
+**macOS 15 or later, on Apple silicon (M1 or later)**
 
-1. Download the `arm64` dmg for Apple silicon (M1 or later), or the `x86_64` dmg
-   for an Intel Mac.
+1. Download the `.dmg`.
 2. Open it and drag PDF Shrink onto Applications.
 3. The app is not signed by Apple, so the first launch is blocked. Click *Done*,
    then open System Settings, *Privacy & Security*, and choose *Open Anyway*.
@@ -71,7 +70,7 @@ gentler settings, and discards the copy if nothing matches.
 
     uv run pytest -n auto
 
-Every push to `main` is tested and built on Windows, Apple silicon and Intel. To
+Every push to `main` is tested and built on Windows and macOS. To
 publish a new version, update the number in `pyproject.toml` and
 `src/pdfshrink/__init__.py`, then push a tag such as `v1.0.1`. To build by hand,
 use `packaging/build_macos.sh` or `packaging/build_windows.ps1`.
