@@ -24,6 +24,8 @@ jobs:
       - if: runner.os == 'macOS'
         name: Check that the packaged app starts
         run: |
+          broken=$(find "dist/PDF Shrink.app" -type l ! -exec test -e {} \; -print)
+          if [ -n "$broken" ]; then echo "Broken links:"; echo "$broken"; exit 1; fi
           codesign --verify --deep --strict "dist/PDF Shrink.app"
           "dist/PDF Shrink.app/Contents/MacOS/PDF Shrink" & pid=$!
           sleep 10
