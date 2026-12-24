@@ -9,7 +9,7 @@ offline, and it never changes the original: each result is saved as
 Download the file for your computer from the
 [Releases page](https://github.com/ariesisares/pdf-shrink/releases).
 
-**macOS 13 or later**
+**macOS 15 or later**
 
 1. Download the `arm64` dmg for Apple silicon (M1 or later), or the `x86_64` dmg
    for an Intel Mac.

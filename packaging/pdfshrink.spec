@@ -34,7 +34,7 @@ if mac:
         bundle_identifier="local.pdfshrink", version=__version__,
         info_plist={
             "NSHighResolutionCapable": True,
-            "LSMinimumSystemVersion": "13.0",
+            "LSMinimumSystemVersion": "15.0",
             "CFBundleDocumentTypes": [{
                 "CFBundleTypeName": "PDF document", "CFBundleTypeRole": "Viewer",
                 "LSItemContentTypes": ["com.adobe.pdf"], "LSHandlerRank": "Alternate",

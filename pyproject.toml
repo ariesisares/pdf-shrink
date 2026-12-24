@@ -4,7 +4,9 @@ version = "1.0.0"
 description = "Shrink PDF files locally on macOS and Windows"
 requires-python = ">=3.11"
 dependencies = [
-    "pikepdf>=9.5",
+    "pikepdf>=9.5; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    # Later releases have no ready-made build for Intel Macs.
+    "pikepdf>=9.5,<10.14; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "pillow>=11",
     "pypdfium2>=4.30",
     "fonttools>=4.55",
@@ -19,6 +21,13 @@ pdfshrink-app = "pdfshrink.app:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-xdist>=3.6", "pyinstaller>=6.11"]
+
+[tool.uv]
+required-environments = [
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sys_platform == 'darwin' and platform_machine == 'x86_64'",
+]
 
 [build-system]
 requires = ["hatchling"]
