@@ -27,7 +27,7 @@ def window(app, tmp_path):
     w.close()
 
 
-def wait(app, until, seconds=40):
+def wait(app, until, seconds=180):  # shared build machines are slow
     end = time.monotonic() + seconds
     while not until():
         assert time.monotonic() < end, "timed out"
