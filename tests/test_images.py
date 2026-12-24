@@ -83,4 +83,4 @@ def test_unreachable_target_gives_smallest(tmp_path):
     src = build.single(tmp_path / "a.pdf", build.rgb_jpeg)
     r = compress(src, options=Options(target_bytes=2_000))
     assert r.status == "above_target" and r.new_size < r.original_size * 0.1
-    assert any("readable" in n for n in r.notes)
+    assert any("hard to read" in n for n in r.notes)

@@ -14,14 +14,14 @@ CELL = 10  # pixels averaged per comparison cell
 TOLERANCE = 32  # of 255; compression noise averages out well below this
 
 
-def _thumb(page, gray: bool) -> Image.Image:
-    scale = RENDER_EDGE / max(page.get_width(), page.get_height(), 1)
+def _thumb(page, gray: bool, detail: int = 1) -> Image.Image:
+    scale = RENDER_EDGE * detail / max(page.get_width(), page.get_height(), 1)
     im = page.render(scale=scale).to_pil().convert("L" if gray else "RGB")
-    return im.reduce(CELL)
+    return im.reduce(CELL * detail)
 
 
-def page_difference(a, b, gray: bool = False) -> int:
-    x, y = _thumb(a, gray), _thumb(b, gray)
+def page_difference(a, b, gray: bool = False, detail: int = 1) -> int:
+    x, y = _thumb(a, gray, detail), _thumb(b, gray, detail)
     if x.size != y.size:
         return 255
     extrema = ImageChops.difference(x, y).getextrema()
@@ -29,7 +29,8 @@ def page_difference(a, b, gray: bool = False) -> int:
 
 
 def looks_same(original: Path, candidate: Path, password: str = "", gray: bool = False,
-               progress: Callable[[float], None] = lambda f: None) -> bool:
+               progress: Callable[[float], None] = lambda f: None, tolerance: int = TOLERANCE,
+               detail: int = 1) -> bool:
     try:
         a = pdfium.PdfDocument(original, password=password or None)
     except pdfium.PdfiumError:
@@ -48,7 +49,7 @@ def looks_same(original: Path, candidate: Path, password: str = "", gray: bool =
             i = int(n * step)
             pa, pb = a[i], b[i]
             try:
-                if page_difference(pa, pb, gray) > TOLERANCE:
+                if page_difference(pa, pb, gray, detail) > tolerance:
                     return False
             finally:
                 pa.close()

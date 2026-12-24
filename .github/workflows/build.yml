@@ -30,6 +30,12 @@ jobs:
           "dist/PDF Shrink.app/Contents/MacOS/PDF Shrink" & pid=$!
           sleep 10
           kill -0 $pid && kill $pid
+      - if: runner.os == 'Windows'
+        name: Check that the packaged app compresses
+        run: uv run python packaging/smoke.py "dist/PDF Shrink/PDF Shrink.exe"
+      - if: runner.os == 'macOS'
+        name: Check that the packaged app compresses
+        run: uv run python packaging/smoke.py "dist/PDF Shrink.app/Contents/MacOS/PDF Shrink"
       - uses: actions/upload-artifact@v4
         with:
           name: PDF-Shrink-${{ matrix.os }}

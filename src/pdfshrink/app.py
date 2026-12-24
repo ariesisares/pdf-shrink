@@ -155,6 +155,7 @@ class ElidedLabel(QLabel):
 class FileRow(QFrame):
     removed = Signal(object)
     action = Signal(object)
+    split = Signal(object)
 
     def __init__(self, path: Path):
         super().__init__(objectName="row")
@@ -163,6 +164,7 @@ class FileRow(QFrame):
         self.state = "waiting"
         self.password = ""
         self.allow_signed = False
+        self.split_into = 1
         self.attempted = None  # settings used for the last finished run
         self.result: Result | None = None
 
@@ -185,6 +187,11 @@ class FileRow(QFrame):
         left.addWidget(name)
         left.addWidget(self.bar)
         left.addWidget(self.status)
+        self.splitter = QPushButton()
+        self.splitter.setToolTip("Save it as several files, each within the size limit, so the text stays clear")
+        self.splitter.clicked.connect(lambda: self.split.emit(self))
+        self.splitter.hide()
+        left.addWidget(self.splitter, 0, Qt.AlignmentFlag.AlignLeft)
         box = QHBoxLayout(self)
         box.setContentsMargins(14, 10, 10, 10)
         box.setSpacing(10)
@@ -206,6 +213,7 @@ class FileRow(QFrame):
         self.button.setVisible(bool(button))
         self.button.setText(button)
         self.remove.setVisible(state != "working")
+        self.splitter.hide()
         if state != "done":
             self.saved.setText("")
             self.bar.set(0)
@@ -217,11 +225,16 @@ class FileRow(QFrame):
             self.bar.set(1.0, True)
             return
         text = f"{size_text(r.original_size)} → {size_text(r.new_size)}"
+        if r.parts:
+            text += f" in {len(r.parts)} files"
         if r.status == "above_target":
             text += ". This is the smallest it can go"
         for note in r.notes:
             text += f". {note}"
         self.show_state("done", text, "Show file")
+        if r.suggest_split:
+            self.splitter.setText(f"Split into {r.suggest_split} files instead")
+            self.splitter.show()
         percent = 100 * (1 - r.new_size / r.original_size)
         # Never round up to "100%".
         self.saved.setText(f"−{int(percent * 10) / 10}%" if percent > 99 else f"−{percent:.0f}%")
@@ -339,7 +352,7 @@ class Window(QMainWindow):
         for key, label, text in LEVELS:
             body = QLabel(text, objectName="muted")
             self._card(cards, key, LevelCard(label, body))
-        self.target = QDoubleSpinBox(minimum=0.1, maximum=2000, decimals=1, value=5, suffix=" MB")
+        self.target = QDoubleSpinBox(minimum=0.1, maximum=2000, decimals=1, value=1, suffix=" MB")
         self.target.setAccessibleName("Target size in megabytes")
         self.target.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
         body = QWidget()
@@ -396,14 +409,18 @@ class Window(QMainWindow):
 
     def _restore(self) -> None:
         s = self.settings
-        self.target.setValue(float(s.value("target_mb", 5)))
-        self.cards.get(s.value("level", "balanced"), self.cards["balanced"]).radio.setChecked(True)
+        # Version 1.1 made a 1 MB limit the starting point; later choices are kept.
+        current = int(s.value("settings_version", 1)) >= 2
+        self.target.setValue(float(s.value("target_mb", 1)) if current else 1.0)
+        level = s.value("level", "target") if current else "target"
+        self.cards.get(level, self.cards["target"]).radio.setChecked(True)
         self.gray.setChecked(s.value("grayscale", "false") in (True, "true"))
         saved = s.value("folder", "")
         self._set_folder(Path(saved) if saved and Path(saved).is_dir() else None)
 
     def _save(self) -> None:
         s = self.settings
+        s.setValue("settings_version", 2)
         s.setValue("level", self.level())
         s.setValue("target_mb", self.target.value())
         s.setValue("grayscale", self.gray.isChecked())
@@ -422,7 +439,8 @@ class Window(QMainWindow):
         return Options(
             preset="balanced" if size else level,
             target_bytes=int(size * 1_000_000) if size else None,
-            grayscale=gray, allow_signed=row.allow_signed, password=row.password)
+            grayscale=gray, allow_signed=row.allow_signed, password=row.password,
+            split_into=row.split_into if size else 1)
 
     def _set_folder(self, folder: Path | None) -> None:
         self.out_dir = folder
@@ -466,6 +484,7 @@ class Window(QMainWindow):
                 row = FileRow(f)
                 row.removed.connect(self.remove_row)
                 row.action.connect(self.row_action)
+                row.split.connect(self.split_row)
                 self.rows.append(row)
                 self.list_box.insertWidget(self.list_box.count() - 1, row)
         self._refresh()
@@ -500,6 +519,11 @@ class Window(QMainWindow):
             row.allow_signed = True
             self._start([row])
 
+    def split_row(self, row: FileRow) -> None:
+        if row.result and row.result.suggest_split and not self.job:
+            row.split_into = row.result.suggest_split
+            self._start([row])
+
     # ---- running
 
     def _eligible(self) -> list[FileRow]:
@@ -515,7 +539,10 @@ class Window(QMainWindow):
             self.go.setEnabled(False)
             self.go.setText("Stopping…")
         else:
-            self._start(self._eligible())
+            rows = self._eligible()
+            for r in rows:
+                r.split_into = 1
+            self._start(rows)
 
     def _start(self, rows: list[FileRow]) -> None:
         for r in rows:

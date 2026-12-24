@@ -95,3 +95,31 @@ def test_settings_are_remembered(app, tmp_path):
     again = Window(ini)
     assert again.level() == "target" and again.target.value() == 2.5 and again.gray.isChecked()
     again.close()
+
+
+def test_starts_with_a_one_megabyte_limit_and_offers_to_split(app, window, tmp_path):
+    from test_fit import scans
+    assert window.level() == "target" and window.target.value() == 1.0
+    window.target.setValue(0.1)
+    window.add_paths([scans(tmp_path / "long.pdf", 10, dpi=150)])
+    window.go.click()
+    wait(app, lambda: window.job is None)
+    row = window.rows[0]
+    assert row.splitter.isVisible() and "Split into" in row.splitter.text()
+    row.splitter.click()
+    wait(app, lambda: window.job is None)
+    assert len(row.result.parts) >= 2 and "files" in row.status.text() and not row.splitter.isVisible()
+    assert all(os.path.getsize(p) <= 100_000 for p in row.result.parts)
+
+
+def test_settings_from_the_first_version_move_to_the_limit(app, tmp_path):
+    old = QSettings(str(tmp_path / "s.ini"), QSettings.Format.IniFormat)
+    old.setValue("level", "balanced")
+    old.setValue("target_mb", 5)
+    w = Window(old)
+    assert w.level() == "target" and w.target.value() == 1.0
+    w.cards["strong"].radio.setChecked(True)
+    w.close()
+    again = Window(old)
+    assert again.level() == "strong"
+    again.close()

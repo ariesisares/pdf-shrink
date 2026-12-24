@@ -10,7 +10,8 @@ a = Analysis(
     [str(root / "packaging/launcher.py")],
     pathex=[str(root / "src")],
     datas=[(str(p), "pdfshrink") for p in (root / "src/pdfshrink").glob("*.png")],
-    excludes=["tkinter", "numpy", "PIL._avif", "PySide6.QtNetwork", "PySide6.QtQml", "PySide6.QtQuick",
+    hiddenimports=["_cffi_backend"],  # used by mozjpeg, invisible to the analysis
+    excludes=["tkinter", "PIL._avif", "PySide6.QtNetwork", "PySide6.QtQml", "PySide6.QtQuick",
               "PySide6.QtOpenGL", "PySide6.QtSvg", "PySide6.QtDBus", "IPython", "pytest"],
 )
 mac = sys.platform == "darwin"

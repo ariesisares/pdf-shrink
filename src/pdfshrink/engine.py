@@ -16,7 +16,7 @@ from typing import Callable
 import pikepdf
 from pikepdf import Name
 
-from . import fonts, images, verify
+from . import fit, fonts, images, verify
 from .images import ImageJob, ImageResult, Quality
 
 PRESETS: dict[str, Quality] = {
@@ -25,15 +25,14 @@ PRESETS: dict[str, Quality] = {
     "strong": Quality(dpi=96, jpeg=46, mono_dpi=200),
 }
 
-# Gentle to severe; used to hit a requested file size.
+# Gentle to severe; safer steps to fall back on when a page looks different.
 LADDER: list[Quality] = [
     Quality(220, 85), Quality(200, 80), Quality(175, 74), Quality(150, 68),
     Quality(130, 61), Quality(115, 54), Quality(100, 47, 200), Quality(85, 40, 200),
     Quality(72, 33, 200), Quality(60, 27, 150),
 ]
-ROUGH_DPI = 85  # at or below this, small scanned text gets hard to read
 
-WORKERS = max(2, min(8, (os.cpu_count() or 4) - 1))
+WORKERS = max(2, min(12, (os.cpu_count() or 4) - 1))
 MAX_PIXELS_IN_FLIGHT = 160_000_000
 
 Progress = Callable[[float, str], None]
@@ -58,6 +57,7 @@ class Options:
     grayscale: bool = False
     allow_signed: bool = False
     password: str = ""
+    split_into: int = 1  # with a target: write this many files, each within it
 
 
 @dataclass
@@ -69,6 +69,8 @@ class Result:
     images: int = 0
     fonts: int = 0
     notes: list[str] = field(default_factory=list)
+    parts: list[str] = field(default_factory=list)  # every file, when split
+    suggest_split: int = 0  # files needed to stay readable, if one is not enough
 
 
 # --------------------------------------------------------------- opening
@@ -481,32 +483,333 @@ def _attempt(source: Path, dest: Path, options: Options, q: Quality | None,
             n_fonts = fonts.subset_fonts(pdf)
         _recompress_streams(pdf, lambda f, s: progress(0.8 + f * 0.1, s))
         progress(0.92, "Saving")
-        pdf.save(
-            dest,
-            object_stream_mode=pikepdf.ObjectStreamMode.generate,
-            compress_streams=True,
-            encryption=True if pdf.is_encrypted else None,
-        )
-    return dest.stat().st_size, n_images, n_fonts
+        size = _save(pdf, dest)
+    return size, n_images, n_fonts
 
 
-def _search(attempt, target: int) -> tuple[Quality, tuple[int, int, int]]:
-    """Find the gentlest ladder step that fits the target."""
-    first = attempt(LADDER[0])
-    if first[0] <= target or first[1] == 0:
-        return LADDER[0], first
-    lo, hi = 0, len(LADDER) - 1
-    best = attempt(LADDER[hi])
-    if best[0] > target:
-        return LADDER[hi], best
-    while hi - lo > 1:
-        mid = (lo + hi) // 2
-        r = attempt(LADDER[mid])
-        if r[0] <= target:
-            hi, best = mid, r
-        else:
-            lo = mid
-    return LADDER[hi], best
+# --------------------------------------------------------- fit to a size
+
+GOOD_ENOUGH = 0.22  # average loss up to which text is kept as text at any cost
+RENDER_DPI = 200
+MAX_RENDER_EDGE = 3400
+
+
+def _use_sheets(pdf, obj, sheets: fit.Sheets) -> None:
+    """Turn an image into a form that paints a background and sharp inks over it."""
+    space = obj.get(Name.ColorSpace)
+    n = len(sheets.inks[0][0])
+    if isinstance(space, pikepdf.Array) and str(space[0]) in ("/Indexed", "/I"):
+        space = space[1]
+    if space is None or (n == 1 and _color_space(space)["n"] != 1):
+        space = Name.DeviceGray if n == 1 else Name.DeviceRGB
+
+    def paint(colour) -> str:
+        return " ".join(f"{v / 255:.3f}" for v in colour) + (" g" if n == 1 else " rg")
+
+    parts, resources = [], pikepdf.Dictionary()
+    if isinstance(sheets.back, ImageResult):
+        r = sheets.back
+        resources["/B"] = pdf.make_stream(
+            r.data, Type=Name.XObject, Subtype=Name.Image, Width=r.width, Height=r.height,
+            BitsPerComponent=8, ColorSpace=space, Filter=Name.DCTDecode, Interpolate=True)
+        parts.append("/B Do")
+    else:
+        parts.append(f"{paint(sheets.back)} 0 0 1 1 re f")
+    for i, (colour, r) in enumerate(sheets.inks):
+        resources[f"/M{i}"] = pdf.make_stream(
+            r.data, Type=Name.XObject, Subtype=Name.Image, Width=r.width, Height=r.height,
+            BitsPerComponent=1, ImageMask=True, Filter=Name.CCITTFaxDecode,
+            DecodeParms=pikepdf.Dictionary({f"/{k}": v for k, v in r.parms.items()}))
+        parts.append(f"{paint(colour)} /M{i} Do")
+    for key in list(obj.keys()):
+        if key not in ("/Length", "/Filter", "/DecodeParms", "/OC", "/StructParent"):
+            del obj[key]
+    obj.write(" ".join(parts).encode())
+    obj.Type, obj.Subtype, obj.BBox = Name.XObject, Name.Form, pikepdf.Array([0, 0, 1, 1])
+    obj.Resources = pikepdf.Dictionary(XObject=resources)
+
+
+def _menus(pdf, options: Options, budget: int, layered: bool, progress: Progress):
+    """Encodings for every image we can handle, plus the bytes they use now."""
+    found = [o for o in pdf.objects
+             if isinstance(o, pikepdf.Stream) and o.get(Name.Subtype) == Name.Image]
+    sizes = _placements(pdf)
+    masks: set = set()
+    for o in found:
+        for key in (Name.SMask, Name.Mask):
+            m = o.get(key)
+            if isinstance(m, pikepdf.Stream):
+                masks.add((m.objgen, key == Name.SMask))
+                if o.objgen in sizes:
+                    a, b = sizes[o.objgen], sizes.get(m.objgen, (0, 0))
+                    sizes[m.objgen] = (max(a[0], b[0]), max(a[1], b[1]))
+    area = {o.objgen: max(0.05, min(400.0, w * h)) for o in found
+            for w, h in [sizes.get(o.objgen, (2, 2))]}
+    whole = sum(area.values()) or 1
+    out: list = []
+    pending: deque = deque()
+    flight = done = 0
+    low = Quality(1, 1, 1)  # so that even modest fax scans are considered
+
+    def finish():
+        nonlocal flight, done
+        obj, job, future = pending.popleft()
+        flight -= job.width * job.height
+        done += 1
+        progress(done / len(found), "Compressing images")
+        try:
+            out.append((obj.objgen, future.result()))
+        except Exception:  # undecodable image: leave it untouched
+            pass
+
+    with ThreadPoolExecutor(WORKERS) as pool:
+        for obj in found:
+            try:
+                job = _make_job(obj, sizes.get(obj.objgen), (obj.objgen, True) in masks, options, low)
+            except Exception:
+                job = None
+            if job is None:
+                done += 1
+                continue
+            space = _color_space(obj.get(Name.ColorSpace)) if Name.ColorSpace in obj else None
+            single = isinstance(space, dict) and str(
+                obj.ColorSpace[0] if isinstance(obj.ColorSpace, pikepdf.Array) else ""
+            ) in ("/Separation", "/DeviceN")
+            split = layered and not single and not any(
+                k in obj for k in (Name.SMask, Name.Mask, Name.Decode, Name.ImageMask)
+            ) and not any(objgen == obj.objgen for objgen, _ in masks)
+            here = area[obj.objgen]
+            pending.append((obj, job, pool.submit(
+                fit.build_menu, job, here, budget * here / whole, split)))
+            flight += job.width * job.height
+            while pending and (flight > MAX_PIXELS_IN_FLIGHT or len(pending) > WORKERS * 2):
+                finish()
+        while pending:
+            finish()
+    return out
+
+
+def _heavy_pages(pdf, enough: int) -> list[int]:
+    """Pages whose drawings and text take the most bytes, until `enough` are covered."""
+    weight = []
+    for i, page in enumerate(pdf.pages):
+        seen, total = set(), 0
+
+        def add(stream):
+            nonlocal total
+            if not isinstance(stream, pikepdf.Stream) or stream.objgen in seen:
+                return
+            seen.add(stream.objgen)
+            if stream.get(Name.Subtype) == Name.Image:
+                return
+            total += len(stream.read_raw_bytes())
+            for x in (stream.get(Name.Resources) or {}).get("/XObject", {}).values():
+                add(x)
+
+        contents = page.obj.get(Name.Contents)
+        for s in contents if isinstance(contents, pikepdf.Array) else [contents]:
+            add(s)
+        resources = fonts.page_resources(page)
+        for x in (resources.get(Name.XObject) if resources is not None else None) or {}:
+            add(resources.XObject[x])
+        weight.append((total, i))
+    chosen, covered = [], 0
+    for total, i in sorted(weight, reverse=True):
+        if covered >= enough or total < 12_000:
+            break
+        chosen.append(i)
+        covered += total
+    return sorted(chosen) if covered >= enough else []
+
+
+def _flatten(base: Path, dest: Path, options: Options, pages: list[int], progress: Progress) -> None:
+    """Replace the given pages with pictures of themselves. Links and forms stay."""
+    import pypdfium2 as pdfium
+
+    with _open(base, options.password) as pdf:
+        doc = pdfium.PdfDocument(base, password=options.password or None)
+        try:
+            everything = len(pages) == len(pdf.pages)
+            for done, i in enumerate(pages):
+                shown = doc[i]
+                shown.set_rotation(0)
+                x0, y0, x1, y1 = shown.get_bbox()
+                unit = float(pdf.pages[i].obj.get(Name.UserUnit, 1))
+                scale = min(RENDER_DPI / 72 * unit, MAX_RENDER_EDGE / max(x1 - x0, y1 - y0))
+                im = shown.render(scale=scale, may_draw_forms=False, draw_annots=False).to_pil()
+                shown.close()
+                im = im.convert("L" if options.grayscale else "RGB")
+                r = images._jpeg(im, 93)
+                picture = pdf.make_stream(
+                    r.data, Type=Name.XObject, Subtype=Name.Image, Width=r.width, Height=r.height,
+                    ColorSpace=Name.DeviceGray if im.mode == "L" else Name.DeviceRGB,
+                    BitsPerComponent=8, Filter=Name.DCTDecode)
+                page = pdf.pages[i].obj
+                page.Contents = pdf.make_stream(
+                    f"q {x1 - x0:.4f} 0 0 {y1 - y0:.4f} {x0:.4f} {y0:.4f} cm /Im Do Q".encode())
+                page.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=picture))
+                for key in (Name.StructParents, Name.Group):
+                    if key in page:
+                        del page[key]
+                progress((done + 1) / len(pages), "Drawing pages")
+            if everything:
+                for key in (Name.StructTreeRoot, Name.MarkInfo, Name.OCProperties):
+                    if key in pdf.Root:
+                        del pdf.Root[key]
+        finally:
+            doc.close()
+        _save(pdf, dest)
+
+
+def _save(pdf, dest: Path) -> int:
+    pdf.save(dest, object_stream_mode=pikepdf.ObjectStreamMode.generate, compress_streams=True,
+             encryption=True if pdf.is_encrypted else None)
+    return dest.stat().st_size
+
+
+def _repack(choice: fit.Choice) -> None:
+    data = choice.data.back if isinstance(choice.data, fit.Sheets) else choice.data
+    if isinstance(data, ImageResult) and data.filter == "DCT" and not data.opaque:
+        before = len(data.data)
+        images.repack(data)
+        choice.size += len(data.data) - int(before * fit.PACKED)
+
+
+@dataclass
+class _Fitted:
+    path: Path
+    size: int
+    images: int
+    loss: float
+    readable: bool
+    parts: int = 1  # files of this size it would take to stay readable
+
+
+def _fill_budget(base: Path, dest: Path, options: Options, target: int, layered: bool,
+                 progress: Progress) -> _Fitted:
+    """Re-encode the images of `base` so that the file comes out just under target."""
+    before = base.stat().st_size
+    with _open(base, options.password) as pdf:
+        menus = _menus(pdf, options, target, layered, lambda f, s: progress(f * 0.9, s))
+    fixed = before - sum(m.job.original_size for _, m in menus)
+    clear = sum(m.clear or m.job.original_size for _, m in menus)
+    parts = max(1, math.ceil((clear * 1.08 + fixed) / target))
+    budget, packed = target - fixed - 200, set()
+    best = None
+    for _ in range(5):
+        picked, _ = fit.share_out([m for _, m in menus], budget)
+        with ThreadPoolExecutor(WORKERS) as pool:
+            list(pool.map(_repack, [c for c in picked if id(c) not in packed]))
+        packed |= {id(c) for c in picked}
+        with _open(base, options.password) as pdf:
+            parents: dict = {}
+            for o in pdf.objects:
+                if isinstance(o, pikepdf.Stream) and isinstance(o.get(Name.SMask), pikepdf.Stream):
+                    parents.setdefault(o.SMask.objgen, []).append(o)
+            changed = 0
+            for (objgen, menu), choice in zip(menus, picked):
+                if choice.data is None:
+                    continue
+                obj = pdf.get_object(objgen)
+                changed += 1
+                if isinstance(choice.data, fit.Sheets):
+                    _use_sheets(pdf, obj, choice.data)
+                elif choice.data.opaque:
+                    if Name.Decode not in obj:
+                        for parent in parents.get(objgen, []):
+                            del parent.SMask
+                else:
+                    _apply(pdf, obj, menu.job, choice.data)
+            size = _save(pdf, dest.with_suffix(".try"))
+        text = [(m, c) for (_, m), c in zip(menus, picked) if m.area > 4]
+        poor = sum(m.area for m, c in text if not c.readable)
+        result = _Fitted(dest, size, changed, fit.average_loss([m for _, m in menus], picked),
+                         poor <= 0.1 * sum(m.area for m, _ in text), parts)
+        fits = size <= target
+        if best is None or (fits and (best.size > target or size > best.size)) or (
+                not fits and best.size > target and size < best.size):
+            best = result
+            os.replace(dest.with_suffix(".try"), dest)
+        if fits and size >= target * 0.985:
+            break
+        spent = sum(c.size for c in picked)
+        if fits and spent >= sum(max(c.size for c in m.choices) for _, m in menus):
+            break  # everything already at its best
+        step = target - size
+        if abs(step) < 200:
+            step = -400
+        budget += int(step * (0.95 if step > 0 else 1.05))
+        if budget <= 0 and not fits:
+            break
+    dest.with_suffix(".try").unlink(missing_ok=True)
+    progress(1.0, "Saving")
+    return best
+
+
+def _fit_document(source: Path, tmp: Path, options: Options, target: int,
+                  progress: Progress) -> tuple[_Fitted, int, list[str]]:
+    """Get under the target while keeping as much as possible, in this order:
+    text as text, readable print, colour and detail."""
+    def same(path, drawn=False):
+        # Softness is expected here; this is after missing or wrong pictures.
+        # Hairlines look bolder when drawn small, so compare drawings up close.
+        return verify.looks_same(source, path, options.password, options.grayscale,
+                                 tolerance=70, detail=3 if drawn else 1)
+
+    base = tmp / "base.pdf"
+    size, _, n_fonts = _attempt(source, base, options, None, True, lambda f, s: progress(f * 0.15, s))
+    if n_fonts and not same(base):
+        size, _, n_fonts = _attempt(source, base, options, None, False, lambda f, s: None)
+    if size <= target:
+        return _Fitted(base, size, 0, 0.0, True), n_fonts, []
+
+    with _open(base, options.password) as pdf:
+        pages = len(pdf.pages)
+        image_bytes = sum(len(o.read_raw_bytes()) for o in pdf.objects
+                          if isinstance(o, pikepdf.Stream) and o.get(Name.Subtype) == Name.Image)
+        fixed = size - image_bytes
+        heavy = _heavy_pages(pdf, int(fixed - target * 0.4)) if fixed > target * 0.4 else []
+
+    plans: list[list[int]] = [[]] if fixed < target * 0.97 else []
+    if heavy and len(heavy) < pages:
+        plans.append(heavy)
+    plans.append(list(range(pages)))
+    tried: list[tuple[_Fitted, list[int]]] = []
+    for n, flat in enumerate(plans):
+        start, span = 0.15 + 0.7 * n / len(plans), 0.7 / len(plans)
+        here = lambda f, s, start=start, span=span: progress(start + f * span, s)  # noqa: E731
+        work = base
+        if flat:
+            work = tmp / f"flat{n}.pdf"
+            _flatten(base, work, options, flat, lambda f, s: here(f * 0.4, s))
+        for layered in (True, False):
+            r = _fill_budget(work, tmp / f"fit{n}{int(layered)}.pdf", options, target, layered,
+                             lambda f, s: here((0.4 if flat else 0) + f * (0.6 if flat else 1), s))
+            if same(r.path, bool(flat)):
+                tried.append((r, flat))
+                break
+        done = tried and tried[-1][0]
+        if done and done.size <= target and (done.loss <= GOOD_ENOUGH or done.readable):
+            break
+        # Scans have nothing to gain from being drawn again.
+        if done and not flat and fixed < target * 0.25:
+            break
+    if not tried:
+        raise CompressError("The compressed copy didn't match the original, so it was discarded")
+    fitting = [t for t in tried if t[0].size <= target]
+    best, flat = min(fitting, key=lambda t: t[0].loss) if fitting else min(tried, key=lambda t: t[0].size)
+    notes = []
+    if flat:
+        notes.append("Pages were turned into pictures to fit, so their text can't be selected"
+                     if len(flat) == pages else
+                     f"{len(flat)} detailed page{'s were' if len(flat) > 1 else ' was'} turned into "
+                     f"picture{'s' if len(flat) > 1 else ''} to fit")
+    if not best.readable or best.size > target:
+        notes.append("Small text may be hard to read at this size")
+        best.parts = min(pages, max(2, best.parts))
+    else:
+        best.parts = 1
+    return best, n_fonts, notes
 
 
 def unique_path(folder: Path, stem: str) -> Path:
@@ -540,21 +843,30 @@ def compress(source: str | Path, out_dir: str | Path | None = None,
     except OSError as e:
         raise CompressError("Can't write to the output folder") from e
     with work as tmp:
-        tries = 0
+        if target and options.split_into > 1:
+            return _split(source, folder, Path(tmp), options, target, original, progress)
+
+        if target:
+            best, n_fonts, notes = _fit_document(source, Path(tmp), options, target, progress)
+            if best.size >= original * 0.99:
+                return Result("no_gain", original, original, notes=["Already compact"])
+            if best.size > target:
+                with _open(source, options.password) as pdf:
+                    if len(pdf.attachments):
+                        notes.append("Attached files inside this PDF can't be compressed")
+            final = Path(output) if output else unique_path(folder, source.stem)
+            os.replace(best.path, final)
+            progress(1.0, "Done")
+            return Result("ok" if best.size <= target else "above_target", original, best.size,
+                          str(final), best.images, n_fonts, notes,
+                          suggest_split=best.parts if best.parts > 1 else 0)
 
         def attempt(q, subset=True):
-            nonlocal tries
-            tries += 1
-            start = 0.0 if not target else min(0.75, 0.18 * (tries - 1))
-            span = 0.85 if not target else 0.18
             return _attempt(source, Path(tmp) / _slot(q, subset), options, q, subset,
-                            lambda f, s: progress(start + f * span, s))
+                            lambda f, s: progress(f * 0.85, s))
 
         q = PRESETS[options.preset]
-        if target:
-            q, stats = _search(attempt, target)
-        else:
-            stats = attempt(q)
+        stats = attempt(q)
 
         # Never hand back a file that looks different: compare every rendered
         # page with the original, and fall back to safer passes if it does.
@@ -579,8 +891,6 @@ def compress(source: str | Path, out_dir: str | Path | None = None,
                                  lambda f: progress(0.88 + f * 0.11, "Checking pages")):
                 if note:
                     notes.append(note)
-                if target and q_used and q_used.dpi <= ROUGH_DPI and stats[1]:
-                    notes.append("Images heavily reduced, check that small text is readable")
                 break
         else:
             raise CompressError("The compressed copy didn't match the original, so it was discarded")
@@ -590,9 +900,47 @@ def compress(source: str | Path, out_dir: str | Path | None = None,
         final = Path(output) if output else unique_path(folder, source.stem)
         os.replace(candidate, final)
 
-    status = "above_target" if target and stats[0] > target else "ok"
     progress(1.0, "Done")
-    return Result(status, original, stats[0], str(final), stats[1], stats[2], notes)
+    return Result("ok", original, stats[0], str(final), stats[1], stats[2], notes)
+
+
+def _split(source: Path, folder: Path, tmp: Path, options: Options, target: int,
+           original: int, progress: Progress) -> Result:
+    """Write the document as several files that each fit the target."""
+    with _open(source, options.password) as pdf:
+        pages = len(pdf.pages)
+    count = min(options.split_into, pages)
+    edges = [round(i * pages / count) for i in range(count + 1)]
+    done: list[tuple[_Fitted, list[str]]] = []
+    for n, (a, b) in enumerate(zip(edges, edges[1:])):
+        piece, room = tmp / f"piece{n}.pdf", tmp / f"part{n}"
+        room.mkdir()
+        with _open(source, options.password) as pdf:
+            # Trimming a copy, rather than building a new file, keeps the password.
+            del pdf.pages[b:]
+            del pdf.pages[:a]
+            for key in (Name.Outlines, Name.StructTreeRoot, Name.MarkInfo, Name.PageLabels,
+                        Name.Dests, Name.OpenAction):
+                if key in pdf.Root:
+                    del pdf.Root[key]
+            _save(pdf, piece)
+        best, _, notes = _fit_document(piece, room, options, target,
+                                       lambda f, s, n=n: progress((n + f) / count, f"Part {n + 1}: {s}"))
+        done.append((best, notes))
+    stem, k = f"{source.stem}-compressed", 2
+    while any((folder / f"{stem}-part{i + 1}.pdf").exists() for i in range(count)):
+        stem, k = f"{source.stem}-compressed-{k}", k + 1
+    outputs = []
+    for i, (best, _) in enumerate(done):
+        final = folder / f"{stem}-part{i + 1}.pdf"
+        os.replace(best.path, final)
+        outputs.append(str(final))
+    progress(1.0, "Done")
+    notes = list(dict.fromkeys(note for _, found in done for note in found))
+    biggest = max(best.size for best, _ in done)
+    return Result("ok" if biggest <= target else "above_target", original,
+                  sum(best.size for best, _ in done), outputs[0],
+                  sum(best.images for best, _ in done), 0, notes, outputs)
 
 
 def _slot(q: Quality | None, subset: bool) -> str:

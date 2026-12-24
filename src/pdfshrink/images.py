@@ -12,10 +12,13 @@ import io
 import struct
 from dataclasses import dataclass, field
 
-from PIL import Image, ImageChops
+import mozjpeg_lossless_optimization as mozjpeg
+from PIL import Image, ImageChops, ImageFile
 
 # PDFs legitimately contain very large scans; still refuse absurd ones.
 Image.MAX_IMAGE_PIXELS = 400_000_000
+# Progressive JPEGs are buffered whole; noisy pages outgrow the default guess.
+ImageFile.MAXBLOCK = 16 * 1024 * 1024
 
 MODES = {1: "L", 3: "RGB", 4: "CMYK"}
 
@@ -173,6 +176,16 @@ def _jpeg(im: Image.Image, quality: int) -> ImageResult:
     return ImageResult(buf.getvalue(), *im.size, "DCT", len(im.getbands()))
 
 
+def repack(r: ImageResult) -> ImageResult:
+    """Squeeze a JPEG a little further without touching a single pixel."""
+    if r.filter == "DCT" and r.components != 4:
+        try:
+            r.data = min(r.data, mozjpeg.optimize(r.data), key=len)
+        except ValueError:
+            pass
+    return r
+
+
 def _ccitt(im: Image.Image) -> ImageResult:
     """Group 4 fax encoding: the best widely-readable codec for line art."""
     buf = io.BytesIO()
@@ -204,7 +217,7 @@ def jpx_components(data: bytes) -> int:
     return len(Image.open(io.BytesIO(data)).getbands())
 
 
-def _load(job: ImageJob, size: tuple[int, int]) -> Image.Image:
+def _load(job: ImageJob, size: tuple[int, int], tight: bool = False) -> Image.Image:
     if job.kind == "raw":
         return _unpack(job)
     im = Image.open(io.BytesIO(job.data))
@@ -212,7 +225,8 @@ def _load(job: ImageJob, size: tuple[int, int]) -> Image.Image:
         if im.size != (job.width, job.height):
             raise ValueError("JPEG header disagrees with the PDF")
         if size != im.size:
-            im.draft(None, (size[0] * 2, size[1] * 2))  # cheap DCT-domain prescale
+            k = 1.2 if tight else 2  # cheap DCT-domain prescale
+            im.draft(None, (int(size[0] * k), int(size[1] * k)))
     im.load()
     if im.mode not in ("L", "RGB", "CMYK"):
         raise ValueError(f"unsupported image mode {im.mode}")
