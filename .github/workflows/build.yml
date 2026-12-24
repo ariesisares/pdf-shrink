@@ -1,0 +1,56 @@
+name: Build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --python 3.12
+      - run: uv run pytest -q -n auto
+      - if: runner.os == 'Windows'
+        run: ./packaging/build_windows.ps1
+      - if: runner.os == 'macOS'
+        run: ./packaging/build_macos.sh
+      - if: runner.os == 'macOS'
+        name: Check that the packaged app starts
+        run: |
+          codesign --verify --deep --strict "dist/PDF Shrink.app"
+          "dist/PDF Shrink.app/Contents/MacOS/PDF Shrink" & pid=$!
+          sleep 10
+          kill -0 $pid && kill $pid
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PDF-Shrink-${{ matrix.os }}
+          path: |
+            dist/*.zip
+            dist/*.dmg
+          if-no-files-found: error
+
+  # Pushing a tag such as v1.0.0 publishes the downloads on the Releases page.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY"
+          --title "PDF Shrink ${GITHUB_REF_NAME#v}"
+          --notes "macOS, Apple silicon (M1 or later): the arm64 dmg. macOS, Intel: the x86_64 dmg. Windows: the zip."
